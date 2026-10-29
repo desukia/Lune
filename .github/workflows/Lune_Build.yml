@@ -1,0 +1,255 @@
+name: Build Lune iOS Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_platform:
+        description: 'Build platform (macos = Xcode, linux = xtool)'
+        required: true
+        type: choice
+        default: 'macos'
+        options:
+          - macos
+          - linux
+      xcode_xip_url:
+        description: 'URL for Xcode.xip or darwin.artifactbundle (the file must be uploaded in go.file or use a hotlink) (required for Linux xtool build if not set in Secrets)'
+        required: false
+        type: string
+        default: ''
+      test_build:
+        description: 'Test mode (uploads the artifact only, without creating a GitHub release)'
+        required: false
+        type: boolean
+        default: false
+        
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    if: ${{ inputs.build_platform == 'macos' || inputs.build_platform == '' }}
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Select latest Xcode
+        run: |
+          sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+          xcodebuild -version
+
+      - name: Read version
+        id: version
+        run: |
+          VERSION=$(/usr/libexec/PlistBuddy -c "Print CFBundleShortVersionString" Lune/Resources/Info.plist 2>/dev/null || echo "0.0.1")
+          echo "version=$VERSION" >> $GITHUB_OUTPUT
+          echo "Building Lune version: $VERSION"
+
+      - name: Build and Archive
+        run: |
+          mkdir -p build
+          xcodebuild archive \
+            -project Lune.xcodeproj \
+            -scheme Lune \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            -archivePath build/Lune.xcarchive \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES
+
+      - name: Package IPA
+        run: |
+          mkdir -p build/Payload
+          cp -R build/Lune.xcarchive/Products/Applications/Lune.app build/Payload/
+          cd build
+          zip -qr "Lune-${{ steps.version.outputs.version }}.ipa" Payload
+          ls -la "Lune-${{ steps.version.outputs.version }}.ipa"
+
+      - name: Upload IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Lune-${{ steps.version.outputs.version }}-iOS-IPA
+          path: build/*.ipa
+
+      - name: Create Github Release
+        if: ${{ !inputs.test_build }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.version }}
+          name: Lune ${{ steps.version.outputs.version }} (iOS)
+          files: build/*.ipa
+
+  build-linux:
+    if: ${{ inputs.build_platform == 'linux' }}
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Read version
+        id: version
+        run: |
+          VERSION=$(grep -A1 'CFBundleShortVersionString' Lune/Resources/Info.plist | grep '<string>' | sed -E 's/.*<string>(.*)<\/string>.*/\1/' | tr -d '[:space:]')
+          VERSION=${VERSION:-0.0.1}
+          echo "version=$VERSION" >> $GITHUB_OUTPUT
+          echo "Building Lune version (Linux xtool): $VERSION"
+
+      - name: Install Swift Toolchain
+        uses: SwiftyLab/setup-swift@latest
+        with:
+          swift-version: '6.4'
+
+      - name: Install Linux Dependencies & xtool
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y usbmuxd libimobiledevice-utils zip curl fuse libfuse2
+          ARCH=$(uname -m)
+          curl -fL "https://github.com/xtool-org/xtool/releases/latest/download/xtool-${ARCH}.AppImage" -o /tmp/xtool.AppImage
+          chmod +x /tmp/xtool.AppImage
+          /tmp/xtool.AppImage --appimage-extract
+          sudo mv squashfs-root /opt/xtool
+          sudo ln -sf /opt/xtool/AppRun /usr/local/bin/xtool
+          xtool --help
+
+      - name: Setup Darwin SDK (xtool)
+        env:
+          INPUT_URL: ${{ inputs.xcode_xip_url }}
+          SECRET_XIP_URL: ${{ secrets.XCODE_XIP_URL }}
+          SECRET_SDK_URL: ${{ secrets.DARWIN_SDK_URL }}
+        run: |
+          SDK_URL="${INPUT_URL:-${SECRET_SDK_URL:-$SECRET_XIP_URL}}"
+          if [ -z "$SDK_URL" ]; then
+            echo "::error::Missing Xcode/Darwin SDK URL. Provide 'xcode_xip_url' input (supports GoFile links!) or set DARWIN_SDK_URL / XCODE_XIP_URL in GitHub Secrets."
+            exit 1
+          fi
+
+          if [[ "$SDK_URL" == *"gofile.io/d/"* ]]; then
+            echo "Resolving GoFile direct link..."
+            git clone --depth 1 https://github.com/WebStaticCS/GoFile-Direct-Link.git /tmp/gofile-dl || true
+            python3 -m pip install -q requests pathvalidate tqdm
+            GOFILE_INFO=$(SDK_URL="$SDK_URL" python3 - <<'PYEOF'
+          import hashlib, os, sys, time, urllib.parse, requests
+
+          url = os.environ["SDK_URL"].strip().rstrip("/")
+          content_id = url.split("/")[-1]
+          ua = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+          # Create guest account token
+          acc = requests.post("https://api.gofile.io/accounts", headers={"User-Agent": ua}, timeout=20).json()
+          if acc.get("status") != "ok":
+              raise SystemExit(f"GoFile account creation failed: {acc}")
+          token = acc["data"]["token"]
+
+          # Compute dynamic X-Website-Token
+          tw = int(time.time()) // 14400
+          raw = f"{ua}::en-US::{token}::{tw}::12af056dacea0b"
+          wt = hashlib.sha256(raw.encode()).hexdigest()
+
+          headers = {
+              "Authorization": f"Bearer {token}",
+              "User-Agent": ua,
+              "X-Website-Token": wt,
+              "X-BL": "en-US",
+          }
+
+          def collect_files(cid):
+              res = requests.get(f"https://api.gofile.io/contents/{cid}?cache=true", headers=headers, timeout=20).json()
+              if res.get("status") != "ok":
+                  raise SystemExit(f"GoFile contents error: {res}")
+              data = res["data"]
+              out = []
+              if data.get("type") == "folder":
+                  for child_id, child in data.get("children", {}).items():
+                      if child.get("type") == "folder":
+                          out.extend(collect_files(child_id))
+                      elif child.get("link"):
+                          out.append((child.get("name", "Xcode.xip"), urllib.parse.unquote(child["link"])))
+              elif data.get("link"):
+                  out.append((data.get("name", "Xcode.xip"), urllib.parse.unquote(data["link"])))
+              return out
+
+          files = collect_files(content_id)
+          if not files:
+              raise SystemExit("No files found in GoFile link")
+
+          chosen = files[0]
+          for name, link in files:
+              low = name.lower()
+              if low.endswith(".xip") or ".artifactbundle" in low:
+                  chosen = (name, link)
+                  break
+
+          print(f"{token}|{chosen[1]}|{chosen[0]}|{ua}")
+          PYEOF
+            )
+            GOFILE_TOKEN="${GOFILE_INFO%%|*}"
+            REST="${GOFILE_INFO#*|}"
+            DIRECT_LINK="${REST%%|*}"
+            REST2="${REST#*|}"
+            FILE_NAME="${REST2%%|*}"
+            GOFILE_UA="${REST2#*|}"
+            TARGET_PATH="/tmp/${FILE_NAME:-Xcode.xip}"
+            echo "Downloading $FILE_NAME from GoFile..."
+            curl -fL -A "$GOFILE_UA" -H "Cookie: accountToken=${GOFILE_TOKEN}" "$DIRECT_LINK" -o "$TARGET_PATH"
+          else
+            TARGET_PATH="/tmp/Xcode.xip"
+            if [[ "$SDK_URL" == *.artifactbundle* ]] || [[ "$SDK_URL" == *.tar.gz ]] || [[ "$SDK_URL" == *.zip ]]; then
+              TARGET_PATH="$SDK_URL"
+            else
+              curl -fL "$SDK_URL" -o "$TARGET_PATH"
+            fi
+          fi
+
+          if [[ "$TARGET_PATH" == *.artifactbundle* ]] || [[ "$TARGET_PATH" == *.tar.gz ]] || [[ "$TARGET_PATH" == *.zip ]]; then
+            swift sdk install "$TARGET_PATH" || true
+          else
+            xtool sdk install "$TARGET_PATH" --slim
+          fi
+          xtool sdk status || swift sdk list
+
+      - name: Patch project for Linux
+        run: python3 .github/scripts/patch_linux.py
+
+      - name: Build with xtool
+        run: |
+          xtool dev build -c release --ipa
+
+      - name: Package IPA
+        run: |
+          mkdir -p build
+          IPA_PATH=$(find . -maxdepth 4 -name "*.ipa" -type f | head -n 1)
+          if [ -n "$IPA_PATH" ]; then
+            cp "$IPA_PATH" "build/Lune-${{ steps.version.outputs.version }}-linux.ipa"
+            ls -la "build/Lune-${{ steps.version.outputs.version }}-linux.ipa"
+          else
+            APP_PATH=$(find . -maxdepth 4 -name "Lune.app" -type d | head -n 1)
+            if [ -n "$APP_PATH" ]; then
+              mkdir -p build/Payload
+              cp -R "$APP_PATH" build/Payload/
+              cd build
+              zip -qr "Lune-${{ steps.version.outputs.version }}-linux.ipa" Payload
+              ls -la "Lune-${{ steps.version.outputs.version }}-linux.ipa"
+            else
+              echo "::error::Lune.ipa or Lune.app not found after xtool build"
+              exit 1
+            fi
+          fi
+
+      - name: Upload IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Lune-${{ steps.version.outputs.version }}-iOS-Linux-IPA
+          path: build/*.ipa
+
+      - name: Create Github Release
+        if: ${{ !inputs.test_build }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.version }}
+          name: Lune ${{ steps.version.outputs.version }} (iOS - Linux xtool)
+          files: build/*.ipa
+          body_path: .github/release_notes.md

@@ -1,0 +1,5 @@
+version: 1
+bundleID: com.demonlab.lune
+product: Lune
+infoPath: Lune/Resources/Info.plist
+iconPath: Lune/Resources/Assets.xcassets/AppIcon.appiconset/icon_1024.png
